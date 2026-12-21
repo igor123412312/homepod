@@ -1,7 +1,7 @@
-name: Test and build HomePod Music v0.9.0
+name: Test and build HomePod Music
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
   workflow_dispatch:
 
 permissions:
@@ -11,6 +11,9 @@ jobs:
   test-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
+    env:
+      APP_VERSION: "0.9.1"
+      APK: _centuryplay/app/build/outputs/apk/personal/app-personal.apk
     steps:
       - uses: actions/checkout@v4
       - name: Validate patch scripts
@@ -36,7 +39,7 @@ jobs:
             chmod 600 "$HOME/.android/debug.keystore"
             echo "Using persistent signing keystore from GitHub Secrets."
           else
-            echo "::warning::No stable keystore secret; a new runner debug key may block APK upgrades. See SIGNING_UK.md"
+            echo "::warning::No stable keystore secret; a new runner debug key may block APK upgrades."
           fi
       - name: Pin exact upstream commit and apply patches
         run: python3 prepare.py
@@ -44,12 +47,12 @@ jobs:
         working-directory: _centuryplay
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleDebug testDebugUnitTest assembleDebugAndroidTest
+          ./gradlew --no-daemon --stacktrace assembleDebug assemblePersonal testDebugUnitTest assembleDebugAndroidTest
       - name: Check that the APK archive is complete
         run: |
           python3 - <<'PY'
-          import zipfile
-          apk = '_centuryplay/app/build/outputs/apk/debug/app-debug.apk'
+          import os, zipfile
+          apk = os.environ['APK']
           with zipfile.ZipFile(apk) as z:
               assert z.testzip() is None
               for required in ['AndroidManifest.xml','classes.dex']:
@@ -59,33 +62,59 @@ jobs:
       - name: Validate installed-app permissions in APK
         run: |
           set -euo pipefail
-          APK="_centuryplay/app/build/outputs/apk/debug/app-debug.apk"
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump xmltree "$APK" AndroidManifest.xml > manifest-dump.txt
           if grep -Eq 'BIND_NOTIFICATION_LISTENER_SERVICE|android.permission.ACCESS_LOCAL_NETWORK' manifest-dump.txt; then
             echo "::error::APK contains unnecessary sensitive or premature LAN permission"
             exit 1
           fi
+          # Allowlist, not blocklist: a dependency must not add a permission unnoticed.
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$APK" | sed -n "s/^uses-permission: name='\([^']*\)'.*/\1/p" | sort -u > permissions.txt
+          cat permissions.txt
+          sort -u > allowed.txt <<'EOF'
+          android.permission.ACCESS_NETWORK_STATE
+          android.permission.ACCESS_WIFI_STATE
+          android.permission.CHANGE_WIFI_MULTICAST_STATE
+          android.permission.FOREGROUND_SERVICE
+          android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK
+          android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION
+          android.permission.FOREGROUND_SERVICE_MICROPHONE
+          android.permission.INTERNET
+          android.permission.NEARBY_WIFI_DEVICES
+          android.permission.POST_NOTIFICATIONS
+          android.permission.RECORD_AUDIO
+          android.permission.WAKE_LOCK
+          ua.homepodmusic.personalcast.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
+          EOF
+          EXTRA=$(comm -23 permissions.txt allowed.txt)
+          if [ -n "$EXTRA" ]; then echo "::error::Unexpected permissions: $EXTRA"; exit 1; fi
+          if "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | grep -E 'application-debuggable|testOnly'; then
+            echo "::error::The APK for the phone must not be debuggable"; exit 1
+          fi
           echo "APK permissions OK"
       - name: Verify APK signature and reject privileged components
         run: |
           set -euo pipefail
-          APK="_centuryplay/app/build/outputs/apk/debug/app-debug.apk"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK" | tee signing-report.txt
           if grep -Eq 'ShizukuProvider|INTERACT_ACROSS_USERS_FULL|BIND_NOTIFICATION_LISTENER_SERVICE|android.permission.ACCESS_LOCAL_NETWORK' manifest-dump.txt; then
             echo "::error::Unexpected elevated component/permission in APK manifest"
             exit 1
           fi
+          sha256sum "$APK" | tee -a signing-report.txt
+          cp permissions.txt manifest-dump.txt "$RUNNER_TEMP"/ && cp "$APK" "HomePod-Music-$APP_VERSION.apk"
           echo "Signature and component checks PASS"
       - name: Upload signing report
         uses: actions/upload-artifact@v4
         with:
-          name: HomePod-Music-v0.9.0-signing-report
-          path: signing-report.txt
-      - name: Upload debug APK
+          name: HomePod-Music-${{ env.APP_VERSION }}-audit
+          path: |
+            signing-report.txt
+            permissions.txt
+            manifest-dump.txt
+      - name: Upload APK for the phone
         uses: actions/upload-artifact@v4
         with:
-          name: HomePod-Music-v0.9.0-debug-APK
-          path: _centuryplay/app/build/outputs/apk/debug/app-debug.apk
+          name: HomePod-Music-${{ env.APP_VERSION }}-APK
+          path: HomePod-Music-${{ env.APP_VERSION }}.apk
           if-no-files-found: error
       - name: Enable KVM for Android emulator (if provided by runner)
         run: |
@@ -96,11 +125,16 @@ jobs:
           api-level: 35
           arch: x86_64
           profile: pixel_6
-          script: cd _centuryplay && ./gradlew --no-daemon connectedDebugAndroidTest
+          script: |
+            adb install "$APK"
+            adb shell am start -W -n ua.homepodmusic.personalcast/com.airplay.streamer.HomePodMusicLauncherActivity
+            sleep 8 && adb shell pidof ua.homepodmusic.personalcast
+            adb uninstall ua.homepodmusic.personalcast
+            cd _centuryplay && ./gradlew --no-daemon connectedDebugAndroidTest
       - name: Upload emulator test reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: HomePod-Music-v0.9.0-emulator-reports
+          name: HomePod-Music-${{ env.APP_VERSION }}-emulator-reports
           path: _centuryplay/app/build/reports/androidTests/
           if-no-files-found: ignore

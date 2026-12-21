@@ -8,20 +8,24 @@ import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from prepare import APP_ID, SOURCE_REF, SOURCE_COMMIT, patch_capture, patch_gradle, patch_manifest, patch_tile, patch_app_and_tile_strings, patch_permissions, patch_prefs, patch_log_server, patch_consent, prepare
+from prepare import APP_ID, SOURCE_REF, SOURCE_COMMIT, patch_capture, patch_gradle, patch_manifest, patch_tile, patch_app_and_tile_strings, patch_permissions, patch_prefs, patch_log_server, patch_consent, patch_personal_build_type, patch_without_notification_access, patch_main_activity, VERSION_CODE, VERSION_NAME, prepare
 
 SAMPLE_MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
 <uses-permission android:name="android.permission.INTERNET"/>
 <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>
 <application android:allowBackup="true" android:icon="@mipmap/ic_launcher"
- android:roundIcon="@mipmap/ic_launcher_round">
-<activity android:name=".MainActivity" android:exported="true">
+ android:roundIcon="@mipmap/ic_launcher_round" android:usesCleartextTraffic="true">
+<activity
+    android:name=".MainActivity"
+    android:exported="true">
 <intent-filter>
 <action android:name="android.intent.action.MAIN" />
 <category android:name="android.intent.category.LAUNCHER" />
 </intent-filter>
+<meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
 </activity>
+<activity android:name=".ShortcutActivity" android:exported="true" />
 <service android:name=".service.AirPlayTileService" android:exported="true" />
 <!-- Shizuku (optional privileged helper) -->
 <provider
@@ -42,6 +46,15 @@ SAMPLE_MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
 </service>
 </application></manifest>'''
 SAMPLE_CAPTURE = '''class AudioCaptureService {
+    val level: Float get() = instance?.session?.engine?.level ?: 0f
+    private fun endSession(reason: String) {
+        tracker.pause()
+        sessionJobs.forEach { it.cancel() }
+    }
+    fun check() {
+                val pkg = info.packageName ?: continue
+                if (info.isPlaying && s.engine.silenceMs > 6000 && pkg !in warned) { warn() }
+    }
     suspend fun openSource() {
         if (prefs.useShizukuCapture && Build.VERSION.SDK_INT >= 33) {
           useShizuku()
@@ -66,7 +79,12 @@ fun onClick() {
 fun openPicker() {
   val intent = Intent(this, TileDeviceActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
 }'''
-SAMPLE_STRINGS = '<resources><string name="app_name">centuryplay</string><string name="tile_label">airplay</string></resources>'
+SAMPLE_STRINGS = '<resources><string name="app_name">centuryplay</string><string name="tile_label">airplay</string><string name="alert_capture_blocked">%1$s: set up shizuku</string></resources>'
+SAMPLE_CONSENT = '''Toast.makeText(this, R.string.capture_permission_denied, Toast.LENGTH_SHORT).show()
+Toast.makeText(this, R.string.permission_required, Toast.LENGTH_LONG).show()
+add(Manifest.permission.RECORD_AUDIO)
+if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)'''
+SAMPLE_MAIN = "!hasListener && prefs.showNowPlaying -> Setup.NOTIFICATION_ACCESS"
 
 class PatchTests(unittest.TestCase):
     def test_fixed_release(self):
@@ -115,7 +133,7 @@ class PatchTests(unittest.TestCase):
 
     def test_id_and_labels(self):
         self.assertIn(APP_ID, patch_gradle('applicationId = "com.airplay.streamer"\nversionCode = 7\nversionName = "2.1.2"\nimplementation("dev.rikka.shizuku:provider:13.1.5")'))
-        self.assertIn('versionCode = 11', patch_gradle('applicationId = "com.airplay.streamer"\nversionCode = 7\nversionName = "2.1.2"\nimplementation("dev.rikka.shizuku:provider:13.1.5")'))
+        self.assertIn(f'versionCode = {VERSION_CODE}', patch_gradle('applicationId = "com.airplay.streamer"\nversionCode = 7\nversionName = "2.1.2"\nimplementation("dev.rikka.shizuku:provider:13.1.5")'))
         self.assertIn('HomePod Music', patch_app_and_tile_strings(SAMPLE_STRINGS))
         self.assertIn('<string name="tile_label">HomePod Music</string>', patch_app_and_tile_strings(SAMPLE_STRINGS))
 
@@ -133,7 +151,7 @@ class PatchTests(unittest.TestCase):
         self.assertNotIn('ACCESS_LOCAL_NETWORK', patched)
         updated = patch_prefs('return exists && context.checkSelfPermission(LOCAL_NETWORK) != android.content.pm.PackageManager.PERMISSION_GRANTED')
         self.assertIn('targetSdkVersion >= 37', updated)
-        consent = 'add(Manifest.permission.RECORD_AUDIO)\nif (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)'
+        consent = SAMPLE_CONSENT
         self.assertEqual(patch_consent(consent).count('POST_NOTIFICATIONS'), 0)
         self.assertIn('RECORD_AUDIO', patch_consent(consent))
 
@@ -158,8 +176,8 @@ class PatchTests(unittest.TestCase):
         self.assertIn('Музика без кабелів', code)
         self.assertIn('Доступні колонки', code)
         self.assertIn('Вибрати колонку', code)
-        self.assertIn('status.text = "Колонку вибрано. Натисни «Підключити»."', code)
         self.assertIn('stepLabel.text = when', code)
+        self.assertEqual(code.count('status.text = when'), 1, 'one place decides what the status says')
         self.assertIn('Color.rgb(9, 14, 27)', code)
         self.assertNotIn('button.setOnClickListener { selectAndConnect(device) }', code)
         self.assertIn('permissionButton.setOnClickListener', code)
@@ -167,16 +185,54 @@ class PatchTests(unittest.TestCase):
         self.assertIn('if (quickStart && !StreamController.hasRuntimePermissions(this)) requestMissingPermissions()', code)
         self.assertNotIn('BOOT_COMPLETED', code)
 
+    def test_only_needed_components_are_exported(self):
+        ns = '{http://schemas.android.com/apk/res/android}'
+        root = ET.fromstring(patch_manifest(SAMPLE_MANIFEST))
+        exported = {e.get(ns + 'name') for e in root.find('application') if e.get(ns + 'exported') == 'true'}
+        self.assertEqual(exported, {'.HomePodMusicLauncherActivity', '.service.AirPlayTileService'})
+        self.assertEqual(root.find('application').get(ns + 'usesCleartextTraffic'), 'false')
+        self.assertNotIn('android.app.shortcuts', patch_manifest(SAMPLE_MANIFEST))
+
+    def test_personal_build_is_not_debuggable(self):
+        patched = patch_personal_build_type('buildTypes {\n debug { isDebuggable = true }\n}')
+        block = patched.split('create("personal") {')[1].split('}')[0]
+        self.assertIn('isDebuggable = false', block)
+        self.assertIn('checkReleaseBuilds = false', patched)
+        self.assertIn('isMinifyEnabled = false', block)
+        self.assertIn('signingConfigs.getByName("debug")', block)
+
+    def test_stop_and_silence_work_without_notification_access(self):
+        patched = patch_without_notification_access(SAMPLE_CAPTURE)
+        self.assertIn('else com.airplay.streamer.LocalPlayer.pause(this)', patched)
+        self.assertIn('isMusicActive', patched)
+        self.assertNotIn('?: continue', patched)
+        self.assertIn('val silenceMs: Long', patched)
+
+    def test_refused_consent_reaches_the_launcher(self):
+        self.assertEqual(patch_consent(SAMPLE_CONSENT).count('ConsentSignal.refused()'), 2)
+        code = (ROOT/'overlay/HomePodMusicLauncherActivity.kt').read_text()
+        self.assertIn('ConsentSignal.refusals', code)
+        self.assertIn('sessionActive = session.isStreaming', code)
+
+    def test_no_shizuku_advice_in_alert(self):
+        self.assertNotIn('shizuku', patch_app_and_tile_strings(SAMPLE_STRINGS))
+
+    def test_workflow_ships_the_personal_build(self):
+        text = (ROOT/'.github/workflows/build-apk.yml').read_text()
+        self.assertIn('assemblePersonal', text)
+        self.assertIn(f'APP_VERSION: "{VERSION_NAME}"', text)
+
     def test_fail_closed_on_changed_upstream(self):
         for fn, text in [(patch_capture,'outdated engine'), (patch_manifest,'<manifest></manifest>'),
-                         (patch_tile, 'outdated tile'), (patch_app_and_tile_strings, '<resources/>'), (patch_permissions, 'outdated permissions'), (patch_prefs, 'outdated prefs'), (patch_log_server, 'outdated logs'), (patch_consent, 'outdated consent')]:
+                         (patch_tile, 'outdated tile'), (patch_app_and_tile_strings, '<resources/>'), (patch_permissions, 'outdated permissions'), (patch_prefs, 'outdated prefs'), (patch_log_server, 'outdated logs'), (patch_consent, 'outdated consent'), (patch_personal_build_type, 'outdated gradle'),
+                         (patch_without_notification_access, 'outdated engine'), (patch_main_activity, 'outdated screen')]:
             with self.assertRaises(RuntimeError): fn(text)
 
     def test_prepare_checkout_and_reject_double_patch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             inputs = {
-                'app/build.gradle.kts': 'applicationId = "com.airplay.streamer"\nversionCode = 7\nversionName = "2.1.2"\nimplementation("dev.rikka.shizuku:provider:13.1.5")\ntargetSdk = 35\ntestImplementation("junit:junit:4.13.2")',
+                'app/build.gradle.kts': 'applicationId = "com.airplay.streamer"\nversionCode = 7\nversionName = "2.1.2"\nimplementation("dev.rikka.shizuku:provider:13.1.5")\ntargetSdk = 35\ntestImplementation("junit:junit:4.13.2")\nbuildTypes {\n}',
                 'app/src/main/res/values/strings.xml': SAMPLE_STRINGS,
                 'app/src/main/AndroidManifest.xml': SAMPLE_MANIFEST,
                 'app/src/main/java/com/airplay/streamer/service/AudioCaptureService.kt': SAMPLE_CAPTURE,
@@ -184,7 +240,8 @@ class PatchTests(unittest.TestCase):
                 'app/src/main/java/com/airplay/streamer/service/StreamController.kt': 'if (Build.VERSION.SDK_INT >= 33) { add(Manifest.permission.POST_NOTIFICATIONS); add(Manifest.permission.NEARBY_WIFI_DEVICES) }\nif (Build.VERSION.SDK_INT >= 37) add("android.permission.ACCESS_LOCAL_NETWORK")',
                 'app/src/main/java/com/airplay/streamer/util/LogServer.kt': 'serverSocket = ServerSocket(PORT)',
                 'app/src/main/java/com/airplay/streamer/util/Prefs.kt': 'return exists && context.checkSelfPermission(LOCAL_NETWORK) != android.content.pm.PackageManager.PERMISSION_GRANTED',
-                'app/src/main/java/com/airplay/streamer/router/MediaProjectionConsentActivity.kt': 'if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)',
+                'app/src/main/java/com/airplay/streamer/router/MediaProjectionConsentActivity.kt': SAMPLE_CONSENT,
+                'app/src/main/java/com/airplay/streamer/MainActivity.kt': SAMPLE_MAIN,
                 'LICENSE': 'GNU AFFERO GENERAL PUBLIC LICENSE Version 3',
             }
             for rel, content in inputs.items():
@@ -213,9 +270,9 @@ class PatchTests(unittest.TestCase):
             root = pathlib.Path(tmp)
             f = root / 'app/build.gradle.kts'
             f.parent.mkdir(parents=True)
-            f.write_text('applicationId = "com.airplay.streamer"\nversionCode = 7\nversionName = "2.1.2"\nimplementation("dev.rikka.shizuku:provider:13.1.5")\ntargetSdk = 35\ntestImplementation("junit:junit:4.13.2")')
+            f.write_text('applicationId = "com.airplay.streamer"\nversionCode = 7\nversionName = "2.1.2"\nimplementation("dev.rikka.shizuku:provider:13.1.5")\ntargetSdk = 35\ntestImplementation("junit:junit:4.13.2")\nbuildTypes {\n}')
             with self.assertRaises(FileNotFoundError): prepare(src=root, download=False)
-            self.assertEqual(f.read_text(), 'applicationId = "com.airplay.streamer"\nversionCode = 7\nversionName = "2.1.2"\nimplementation("dev.rikka.shizuku:provider:13.1.5")\ntargetSdk = 35\ntestImplementation("junit:junit:4.13.2")')
+            self.assertEqual(f.read_text(), 'applicationId = "com.airplay.streamer"\nversionCode = 7\nversionName = "2.1.2"\nimplementation("dev.rikka.shizuku:provider:13.1.5")\ntargetSdk = 35\ntestImplementation("junit:junit:4.13.2")\nbuildTypes {\n}')
 
     def test_launcher_has_no_automatic_background_capture(self):
         text = (ROOT/'overlay/HomePodMusicLauncherActivity.kt').read_text()

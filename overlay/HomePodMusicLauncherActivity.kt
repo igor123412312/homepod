@@ -61,6 +61,7 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
     private val surface = Color.rgb(20, 31, 50)
     private val surfaceRaised = Color.rgb(29, 46, 71)
     private val success = Color.rgb(116, 229, 183)
+    private val warning = Color.rgb(255, 190, 120)
     private lateinit var status: TextView
     private lateinit var chosen: TextView
     private lateinit var stepLabel: TextView
@@ -81,19 +82,22 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
     private lateinit var permissionButton: Button
     private var sessionActive = false
     private var activeReceiverId: String? = null
+    private var capturing = false
+    private var reconnecting = false
+    private var needsAction = false
+    private var failure: String? = null
+    private var seenRefusals = 0
 
     private val runtimePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         if (results.values.all { it } && StreamController.hasRuntimePermissions(this)) {
-            status.text = "Дозволи надано. Шукаємо HomePod…"
             startDiscoveryIfPermitted()
             repository.ensureFresh()
             showDevices()
             maybeStartFromTile()
         } else {
             quickStart = false
-            status.text = "Надай дозволи Android, щоб знаходити колонку і передавати аудіо."
             showDevices()
         }
     }
@@ -105,6 +109,7 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
         prefs.useShizukuCapture = false // Explicit Android MediaProjection approval, never privileged capture.
         selectedId = getSharedPreferences(STORE, MODE_PRIVATE).getString(KEY_FAVORITE, null)
             ?: prefs.lastSpeakers.singleOrNull()
+        seenRefusals = ConsentSignal.refusals.value
         pendingYoutubeLaunch = savedInstanceState?.getBoolean(KEY_PENDING) ?: false
         pendingTarget = savedInstanceState?.getString(KEY_TARGET)
         quickStart = savedInstanceState?.getBoolean(KEY_QUICK_START)
@@ -118,63 +123,60 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                combine(repository.devices, AudioCaptureService.state) { devices, session -> devices to session }
-                    .collect { (devices, session) ->
+                combine(
+                    repository.devices, AudioCaptureService.state, ConsentSignal.refusals
+                ) { devices, session, refusals -> Triple(devices, session, refusals) }
+                    .collect { (devices, session, refusals) ->
                         discovered = devices.filter {
                             SinkFactory.transportFor(it, prefs.preferAirPlay2) != Transport.UNSUPPORTED
                         }
                         if (selectedId == null) selectedId = prefs.lastSpeakers.singleOrNull()
-                        sessionActive = session.capturing
+                        capturing = session.capturing
+                        // Capture also runs while a connection is failing: only a speaker
+                        // that is really playing counts as an active stream.
+                        sessionActive = session.isStreaming
                         activeReceiverId = session.speakers.firstOrNull {
                             it.status == SpeakerStatus.PLAYING
                         }?.identity
-                        showDevices()
-                        val target = pendingTarget
-                        val speaker = target?.let { session.speaker(it) }
-                        if (pendingYoutubeLaunch && target != null) {
-                            when (speaker?.status) {
-                                SpeakerStatus.PLAYING -> {
-                                    if (QuickConnectPolicy.readyToLaunch(session.capturing, true)) {
-                                        pendingYoutubeLaunch = false
-                                        connectStarted = 0L
-                                        status.text = "HomePod підключено. Відкриваємо YouTube Music…"
-                                        openYoutubeMusic()
-                                    } else {
-                                        status.text = "Очікуємо запуску захоплення аудіо…"
-                                    }
-                                }
-                                SpeakerStatus.NEEDS_PIN, SpeakerStatus.NEEDS_PASSWORD,
-                                SpeakerStatus.NEEDS_ACCEPT -> {
-                                    pendingYoutubeLaunch = false
-                                    status.text = "HomePod очікує підтвердження або PIN. Відкриваємо керування підключенням."
-                                    startActivity(Intent(this@HomePodMusicLauncherActivity, MainActivity::class.java))
-                                }
-                                SpeakerStatus.FAILED -> {
-                                    pendingYoutubeLaunch = false
-                                    status.text = "Не вдалося з’єднатись. Перевір HomePod і спробуй ще раз."
-                                }
-                                else -> {
-                                    if (SystemClock.elapsedRealtime() - connectStarted > CONNECT_TIMEOUT_MS) {
-                                        pendingYoutubeLaunch = false
-                                        status.text = "Підключення триває надто довго. Спробуй вибрати колонку вручну."
-                                    } else {
-                                        status.text = "Підключаємо HomePod… Підтверди запит Android."
-                                    }
-                                }
-                            }
-                        } else if (session.capturing && session.speakers.any {
-                            it.status == SpeakerStatus.PLAYING
-                        }) {
-                            status.text = "Трансляція активна. Відкрий YouTube Music."
-                        } else if (!StreamController.hasRuntimePermissions(this@HomePodMusicLauncherActivity)) {
-                            status.text = "Спочатку надай дозволи Android, щоб знайти HomePod."
-                        } else if (discovered.isNotEmpty()) {
-                            status.text = "Колонка доступна. Натисни «Підключити»."
-                        } else {
-                            status.text = "Шукаємо AirPlay-пристрої у Wi-Fi…"
+                        reconnecting = session.speakers.any { it.status == SpeakerStatus.RECONNECTING }
+                        needsAction = session.speakers.any {
+                            it.status == SpeakerStatus.NEEDS_PIN || it.status == SpeakerStatus.NEEDS_PASSWORD ||
+                                it.status == SpeakerStatus.NEEDS_ACCEPT
                         }
+                        if (refusals != seenRefusals) {
+                            seenRefusals = refusals
+                            if (pendingYoutubeLaunch) {
+                                failConnect("Android не отримав дозволу на захоплення звуку. Натисни «Підключити» ще раз і підтвердь запит.")
+                            }
+                        }
+                        val speaker = pendingTarget?.let { session.speaker(it) }
+                        if (pendingYoutubeLaunch) when (speaker?.status) {
+                            SpeakerStatus.PLAYING ->
+                                if (QuickConnectPolicy.readyToLaunch(session.capturing, true)) {
+                                    pendingYoutubeLaunch = false
+                                    connectStarted = 0L
+                                    openYoutubeMusic()
+                                }
+                            SpeakerStatus.NEEDS_PIN, SpeakerStatus.NEEDS_PASSWORD,
+                            SpeakerStatus.NEEDS_ACCEPT -> {
+                                pendingYoutubeLaunch = false
+                                startActivity(Intent(this@HomePodMusicLauncherActivity, MainActivity::class.java))
+                            }
+                            SpeakerStatus.FAILED -> failConnect(QuickConnectPolicy.explainFailure(speaker?.message))
+                            else -> { /* Still connecting; scheduleTimeout() ends a stuck attempt. */ }
+                        }
+                        showDevices()
                         maybeStartFromTile()
                     }
+            }
+        }
+        lifecycleScope.launch {
+            // Silence is not part of the session state, so it needs its own light refresh.
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    delay(2_000)
+                    if (sessionActive) renderStatus()
+                }
             }
         }
         // Avoid a system permission dialog on ordinary first launch.
@@ -242,13 +244,13 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
             sessionActive && activeReceiverId == device.identity
         )) {
             QuickConnectPolicy.ConnectionAction.ASK_PERMISSIONS -> {
-                status.text = "Спочатку підтверди дозволи Android."
                 requestMissingPermissions()
                 return
             }
             QuickConnectPolicy.ConnectionAction.BUSY -> return
             QuickConnectPolicy.ConnectionAction.REQUIRE_YOUTUBE -> {
-                status.text = "Спочатку встанови YouTube Music."
+                failure = "Спочатку встанови YouTube Music."
+                showDevices()
                 return
             }
             QuickConnectPolicy.ConnectionAction.OPEN_YOUTUBE -> {
@@ -260,10 +262,11 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
         selectedId = device.identity
         getSharedPreferences(STORE, MODE_PRIVATE).edit()
             .putString(KEY_FAVORITE, device.identity).apply()
+        failure = null
         pendingTarget = device.identity
         pendingYoutubeLaunch = true
         connectStarted = SystemClock.elapsedRealtime()
-        status.text = "Підключаємо ${device.displayName}…"
+        showDevices()
         scheduleTimeout(device.identity, connectStarted)
         StreamController.connect(this, device) // The official system MediaProjection consent.
     }
@@ -273,11 +276,25 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
             val elapsed = SystemClock.elapsedRealtime() - startedAt
             delay((CONNECT_TIMEOUT_MS - elapsed).coerceAtLeast(1L))
             if (pendingYoutubeLaunch && pendingTarget == identity && connectStarted == startedAt) {
-                pendingYoutubeLaunch = false
-                status.text = "Час підключення вичерпано. Перевір Wi-Fi або відкрий додаткове керування."
-                showDevices()
+                failConnect("HomePod не відповів за хвилину. Перевір Wi-Fi і спробуй ще раз.")
             }
         }
+    }
+
+    /**
+     * Ends an attempt that did not work. Capture must stop too: the service mutes the phone
+     * and keeps recording for as long as its session exists, even with no speaker connected.
+     */
+    private fun failConnect(reason: String) {
+        val target = pendingTarget
+        pendingYoutubeLaunch = false
+        pendingTarget = null
+        connectStarted = 0L
+        failure = reason
+        // Another speaker may already be playing: then drop only the one that failed.
+        if (sessionActive && target != null) StreamController.disconnect(this, target)
+        else StreamController.stopAll(this)
+        showDevices()
     }
 
     private fun openYoutubeMusic() {
@@ -376,7 +393,7 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
         connectButton.setOnClickListener {
             val preferred = discovered.firstOrNull { it.identity == selectedId }
             if (preferred != null) selectAndConnect(preferred)
-            else status.text = "Оберіть HomePod зі списку нижче або оновіть пошук."
+            else status.text = "Вибери HomePod зі списку нижче або онови пошук."
         }
         gap(panel, 10)
         stopButton = action("Зупинити трансляцію", Color.rgb(114, 43, 52), white)
@@ -385,8 +402,8 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
             pendingYoutubeLaunch = false
             pendingTarget = null
             quickStart = false
+            failure = null
             StreamController.stopAll(this)
-            status.text = "Трансляцію зупинено."
             showDevices()
         }
         gap(panel, 14)
@@ -425,8 +442,9 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
                 requestMissingPermissions()
             } else {
                 startDiscoveryIfPermitted()
+                failure = null
                 repository.refresh()
-                status.text = "Оновлюємо список колонок у Wi-Fi…"
+                showDevices()
             }
         }
         gap(panel, 20)
@@ -443,12 +461,15 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
         diagnostics.setOnClickListener {
             val snapshot = AudioCaptureService.state.value
             val report = buildString {
-                appendLine("HomePod Music v0.8.0 / Android ${android.os.Build.VERSION.SDK_INT}")
+                appendLine("HomePod Music v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}, ${BuildConfig.BUILD_TYPE}) / Android ${android.os.Build.VERSION.SDK_INT}")
+                appendLine("Phone: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+                appendLine("Local network access: ${localNetworkState()}")
                 appendLine("Permissions granted: ${StreamController.hasRuntimePermissions(this@HomePodMusicLauncherActivity)}")
                 appendLine("Discovered: ${discovered.size}, active: ${snapshot.capturing}")
-                appendLine("Pending connect: ${pendingYoutubeLaunch}")
+                appendLine("Pending connect: ${pendingYoutubeLaunch}, last failure: ${failure ?: "none"}")
+                appendLine("Audio packets: ${AudioCaptureService.packetsCaptured}, silent for: ${AudioCaptureService.silenceMs / 1000} s, level: ${AudioCaptureService.level}")
                 appendLine("Selected transport: ${selectedId?.let { id -> discovered.firstOrNull { it.identity == id }?.let { device -> SinkFactory.transportFor(device, prefs.preferAirPlay2) } } ?: "unknown"}")
-                appendLine("State: " + snapshot.speakers.joinToString { it.status.toString() + " (" + it.transport + ")" })
+                appendLine("State: " + snapshot.speakers.joinToString { it.status.toString() + " (" + it.transport + ") " + it.message.orEmpty() + " " + it.stats })
                 appendLine("--- recent logs ---")
                 LogServer.snapshot().takeLast(45).forEach { appendLine(it) }
             }
@@ -471,6 +492,57 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
         }
     }
 
+    private fun phase(): QuickConnectPolicy.Phase = QuickConnectPolicy.phase(
+        hasPermissions = StreamController.hasRuntimePermissions(this),
+        pending = pendingYoutubeLaunch,
+        streaming = sessionActive,
+        silenceMs = AudioCaptureService.silenceMs,
+        reconnecting = reconnecting,
+        needsAction = needsAction,
+        failed = failure != null,
+        targetOnline = discovered.any { it.identity == selectedId }
+    )
+
+    /** The only place that writes the step and status, so an error is not overwritten. */
+    private fun renderStatus() {
+        val current = phase()
+        val good = current == QuickConnectPolicy.Phase.STREAMING
+        val bad = current == QuickConnectPolicy.Phase.FAILED ||
+            current == QuickConnectPolicy.Phase.STREAMING_SILENT
+        stepLabel.text = when (current) {
+            QuickConnectPolicy.Phase.NEEDS_PERMISSIONS -> "01  ·  Дозволи Android"
+            QuickConnectPolicy.Phase.SEARCHING, QuickConnectPolicy.Phase.READY -> "02  ·  Вибери HomePod"
+            QuickConnectPolicy.Phase.CONNECTING -> "02  ·  Підключаємося"
+            QuickConnectPolicy.Phase.NEEDS_ACTION -> "02  ·  Потрібне підтвердження"
+            QuickConnectPolicy.Phase.RECONNECTING -> "03  ·  Відновлюємо зв’язок"
+            QuickConnectPolicy.Phase.STREAMING -> "03  ·  Трансляція активна"
+            QuickConnectPolicy.Phase.STREAMING_SILENT -> "03  ·  Підключено, але тиша"
+            QuickConnectPolicy.Phase.FAILED -> "Не вдалося підключити"
+        }
+        status.text = when (current) {
+            QuickConnectPolicy.Phase.NEEDS_PERMISSIONS -> "Спочатку надай дозволи Android, щоб знайти HomePod."
+            QuickConnectPolicy.Phase.SEARCHING ->
+                if (discovered.isEmpty()) "Шукаємо AirPlay-колонки у Wi-Fi…" else "Вибери колонку зі списку нижче."
+            QuickConnectPolicy.Phase.READY -> "Колонка доступна. Натисни «Підключити»."
+            QuickConnectPolicy.Phase.CONNECTING -> "Підключаємо HomePod… Підтвердь запит Android."
+            QuickConnectPolicy.Phase.NEEDS_ACTION -> "HomePod чекає на підтвердження або код. Відкрий «Додаткове керування та PIN»."
+            QuickConnectPolicy.Phase.RECONNECTING -> "Зв’язок із HomePod перервався. Підключаємося знову…"
+            QuickConnectPolicy.Phase.STREAMING -> "Звук передається на HomePod."
+            QuickConnectPolicy.Phase.STREAMING_SILENT ->
+                "HomePod підключено, але звуку з YouTube Music немає вже ${AudioCaptureService.silenceMs / 1000} с. Увімкни трек. Якщо він уже грає, YouTube Music не дає захопити звук."
+            QuickConnectPolicy.Phase.FAILED -> failure.orEmpty()
+        }
+        stepLabel.setTextColor(if (good) success else if (bad) warning else accent)
+        status.setTextColor(if (good) success else if (bad) warning else secondary)
+    }
+
+    /** Android 17 has a separate LAN permission; report what the system actually decided. */
+    private fun localNetworkState(): String {
+        if (android.os.Build.VERSION.SDK_INT < 37) return "not separate on this Android"
+        val granted = checkSelfPermission(Prefs.LOCAL_NETWORK) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        return if (granted) "granted" else "NOT granted"
+    }
+
     private fun showDevices() {
         if (!::speakersBox.isInitialized) return
         val hasPermissions = StreamController.hasRuntimePermissions(this)
@@ -478,17 +550,10 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
         val selected = discovered.firstOrNull { it.identity == selectedId }
         val savedName = selected?.displayName ?: if (selectedId != null) "збережена (поза мережею)" else "не вибрано"
         chosen.text = "◉  $savedName"
-        stepLabel.text = when {
-            sessionActive -> "03  ·  Трансляція активна"
-            pendingYoutubeLaunch -> "02  ·  Підключаємося"
-            !hasPermissions -> "01  ·  Дозволи Android"
-            else -> "02  ·  Виберіть HomePod"
-        }
-        stepLabel.setTextColor(if (sessionActive) success else accent)
-        status.setTextColor(if (sessionActive) success else secondary)
+        renderStatus()
         discoveryCount.text = "${discovered.size} знайдено"
         connectButton.isEnabled = hasPermissions && QuickConnectPolicy.shouldEnableConnect(selected != null, pendingYoutubeLaunch)
-        stopButton.isEnabled = QuickConnectPolicy.shouldEnableStop(sessionActive, pendingYoutubeLaunch)
+        stopButton.isEnabled = QuickConnectPolicy.shouldEnableStop(capturing, pendingYoutubeLaunch)
         stopButton.alpha = if (stopButton.isEnabled) 1f else 0.50f
         val enabledVolume = QuickConnectPolicy.canAdjustRemoteVolume(
             selected != null || (sessionActive && selectedId == activeReceiverId && selectedId != null)
@@ -516,7 +581,7 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
                 selectedId = device.identity
                 getSharedPreferences(STORE, MODE_PRIVATE).edit()
                     .putString(KEY_FAVORITE, device.identity).apply()
-                status.text = "Колонку вибрано. Натисни «Підключити»."
+                failure = null
                 showDevices()
             }
             gap(speakersBox, 8)

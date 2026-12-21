@@ -19,6 +19,8 @@ SOURCE_REF = 'v2.1.2'
 SOURCE_COMMIT = 'e241344a61008936186718ee0b2feec40ab81e79'  # GitHub-verified release tag
 SOURCE_DIR = ROOT / '_centuryplay'
 APP_ID = 'ua.homepodmusic.personalcast'
+VERSION_NAME = '0.9.1'
+VERSION_CODE = 12
 YTM_PACKAGE = 'com.google.android.apps.youtube.music'
 
 
@@ -35,16 +37,40 @@ def patch_gradle(source: str) -> str:
         f'applicationId = "{APP_ID}"', 'applicationId')
     source = substitute_exactly_once(source,
         r'versionCode\s*=\s*7',
-        'versionCode = 11', 'new versionCode')
+        f'versionCode = {VERSION_CODE}', 'new versionCode')
     source = substitute_exactly_once(source,
         r'versionName\s*=\s*"2\.1\.2"',
-        'versionName = "0.9.0"', 'product versionName')
+        f'versionName = "{VERSION_NAME}"', 'product versionName')
     return substitute_exactly_once(source,
         r'\s*implementation\("dev\.rikka\.shizuku:provider:13\.1\.5"\)',
         '', 'disable unused Shizuku provider dependency')
 
 
+def patch_personal_build_type(source: str) -> str:
+    """Add the build that is installed on the phone.
+
+    The debug build is debuggable, so anyone with USB access can read its saved pairing
+    keys. "personal" is the same code without that flag. It is not minified, and it is
+    signed with the same key as debug (the persistent one when CI has the secret).
+    """
+    return substitute_exactly_once(source,
+        r'(buildTypes\s*\{)',
+        lambda m: 'lint { checkReleaseBuilds = false }\n\n    ' + m.group(1) + """
+        create("personal") {
+            isDebuggable = false
+            isMinifyEnabled = false
+            isShrinkResources = false
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+        }""",
+        'personal build type')
+
+
 def patch_strings(source: str) -> str:
+    source = substitute_exactly_once(source,
+        r'<string name="alert_capture_blocked">[^<]*</string>',
+        '<string name="alert_capture_blocked">%1$s грає, але звук не захоплюється. '
+        'Можливо, застосунок забороняє захоплення звуку.</string>', 'capture alert without Shizuku')
     return substitute_exactly_once(source,
         r'<string name="app_name">[^<]*</string>',
         '<string name="app_name">HomePod Music</string>', 'app_name')
@@ -114,6 +140,23 @@ def patch_manifest(source: str) -> str:
         r'android:permission="android\.permission\.INTERACT_ACROSS_USERS_FULL"\s*/>',
         '\n        <provider android:name="rikka.shizuku.ShizukuProvider" tools:node="remove" />',
         'remove exported privileged provider', flags=re.S)
+    # MainActivity is no longer the launcher: only this app opens it. Its static shortcut
+    # pointed at the upstream package name and could never work here.
+    source = substitute_exactly_once(source,
+        r'(<activity android:name="\.MainActivity"\s+android:exported=)"true"',
+        r'\g<1>"false"', 'advanced screen is internal')
+    source = substitute_exactly_once(source,
+        r'\s*<meta-data\s+android:name="android\.app\.shortcuts"\s+'
+        r'android:resource="@xml/shortcuts"\s*/>',
+        '', 'remove shortcut to upstream package')
+    # Launcher shortcuts start with this app's own identity, so other apps need no access.
+    source = substitute_exactly_once(source,
+        r'(android:name="\.ShortcutActivity"\s+android:exported=)"true"',
+        r'\g<1>"false"', 'shortcut target is internal')
+    # AirPlay uses raw sockets, which this flag does not cover; nothing uses HTTP URLs.
+    source = substitute_exactly_once(source,
+        r'android:usesCleartextTraffic="true"',
+        'android:usesCleartextTraffic="false"', 'no cleartext HTTP')
     # Fail closed if malformed manifest or exported launcher incorrectly configured.
     root = ET.fromstring(source)
     android_ns = '{http://schemas.android.com/apk/res/android}'
@@ -155,6 +198,40 @@ def patch_capture(source: str) -> str:
     if source.count('addMatchingUid(ytmUid)') != 1:
         raise RuntimeError('Unexpected capture filter count')
     return source
+
+
+def patch_without_notification_access(source: str) -> str:
+    """Replace two features that silently died with the notification listener."""
+    source = substitute_exactly_once(source,
+        r'(val level: Float get\(\) = instance\?\.session\?\.engine\?\.level \?: 0f)',
+        r'''\g<1>
+
+        /** Milliseconds of continuous digital silence, for the status and diagnostics. */
+        val silenceMs: Long get() = instance?.session?.engine?.silenceMs ?: 0L
+        val packetsCaptured: Long get() = instance?.session?.engine?.packetsCaptured ?: 0L''',
+        'expose capture health')
+    # Stop must also stop the music, or it continues from the phone speaker.
+    source = substitute_exactly_once(source,
+        r'tracker\.pause\(\)(\s*sessionJobs\.forEach)',
+        r'if (tracker.hasAccess) tracker.pause() else com.airplay.streamer.LocalPlayer.pause(this)\g<1>',
+        'pause player on stop')
+    # Silent capture was detected only through the listener. AudioManager knows if music plays.
+    source = substitute_exactly_once(source,
+        r'val pkg = info\.packageName \?: continue\s*'
+        r'if \(info\.isPlaying && s\.engine\.silenceMs > 6000',
+        '''val pkg = info.packageName ?: "com.google.android.apps.youtube.music"
+                val playing = if (tracker.hasAccess) info.isPlaying
+                    else (getSystemService(AUDIO_SERVICE) as AudioManager).isMusicActive
+                if (playing && s.engine.silenceMs > 6000''',
+        'silent capture check')
+    return source
+
+
+def patch_main_activity(source: str) -> str:
+    # Do not send the user to a notification-access list where this app cannot appear.
+    return substitute_exactly_once(source,
+        r'!hasListener && prefs\.showNowPlaying -> Setup\.NOTIFICATION_ACCESS',
+        'false -> Setup.NOTIFICATION_ACCESS', 'no notification access card')
 
 
 
@@ -203,6 +280,11 @@ def patch_consent(source: str) -> str:
     # The upstream consent trampoline's result callback checks RECORD_AUDIO even
     # when only POST_NOTIFICATIONS is requested, incorrectly rejecting permission.
     # Remove optional notification request and rely on record-audio permission only.
+    # Every exit without capture tells the launcher, which otherwise waits for a minute.
+    for string in ('capture_permission_denied', 'permission_required'):
+        source = substitute_exactly_once(source,
+            r'(Toast\.makeText\(this, R\.string\.' + string + r'\b)',
+            r'com.airplay.streamer.ConsentSignal.refused()\n            \g<1>', f'report {string}')
     return substitute_exactly_once(source,
         r'if \(Build\.VERSION\.SDK_INT >= 33\) add\(Manifest\.permission\.POST_NOTIFICATIONS\)\s*',
         '', 'optional notification permission from consent flow')
@@ -250,15 +332,16 @@ def prepare(src: Path = SOURCE_DIR, download: bool = True) -> Path:
         if commit != SOURCE_COMMIT:
             raise RuntimeError(f'Unexpected centuryplay commit {commit}; expected {SOURCE_COMMIT}')
     targets = {
-        'app/build.gradle.kts': lambda text: patch_instrumentation_gradle(patch_gradle(text)),
+        'app/build.gradle.kts': lambda text: patch_personal_build_type(patch_instrumentation_gradle(patch_gradle(text))),
         'app/src/main/AndroidManifest.xml': patch_manifest,
-        'app/src/main/java/com/airplay/streamer/service/AudioCaptureService.kt': patch_capture,
+        'app/src/main/java/com/airplay/streamer/service/AudioCaptureService.kt': lambda text: patch_without_notification_access(patch_capture(text)),
         'app/src/main/java/com/airplay/streamer/service/AirPlayTileService.kt': patch_tile,
         'app/src/main/res/values/strings.xml': patch_app_and_tile_strings,
         'app/src/main/java/com/airplay/streamer/service/StreamController.kt': patch_permissions,
         'app/src/main/java/com/airplay/streamer/util/Prefs.kt': patch_prefs,
         'app/src/main/java/com/airplay/streamer/util/LogServer.kt': patch_log_server,
         'app/src/main/java/com/airplay/streamer/router/MediaProjectionConsentActivity.kt': patch_consent,
+        'app/src/main/java/com/airplay/streamer/MainActivity.kt': patch_main_activity,
     }
     output_files = {}
     for relative_path, patch in targets.items():
@@ -272,9 +355,10 @@ def prepare(src: Path = SOURCE_DIR, download: bool = True) -> Path:
     launcher = src / 'app/src/main/java/com/airplay/streamer/HomePodMusicLauncherActivity.kt'
     icon = src / 'app/src/main/res/drawable/ic_homepod_music.xml'
     policy = src / 'app/src/main/java/com/airplay/streamer/QuickConnectPolicy.kt'
+    session = src / 'app/src/main/java/com/airplay/streamer/PersonalSession.kt'
     testpath = src / 'app/src/test/java/com/airplay/streamer'
     androidtest = src / 'app/src/androidTest/java/com/airplay/streamer'
-    if launcher.exists() or icon.exists() or policy.exists() or (testpath / 'PolicyJUnitTest.kt').exists() or (androidtest / 'LauncherSmokeTest.kt').exists():
+    if launcher.exists() or icon.exists() or policy.exists() or session.exists() or (testpath / 'PolicyJUnitTest.kt').exists() or (androidtest / 'LauncherSmokeTest.kt').exists():
         raise RuntimeError('Checkout is already modified; provide a clean v2.1.2 checkout')
     for file, content in output_files.items():
         file.write_text(content, encoding='utf-8')
@@ -283,6 +367,7 @@ def prepare(src: Path = SOURCE_DIR, download: bool = True) -> Path:
     shutil.copyfile(ROOT / 'overlay/HomePodMusicLauncherActivity.kt', launcher)
     shutil.copyfile(ROOT / 'overlay/ic_homepod_music.xml', icon)
     shutil.copyfile(ROOT / 'overlay/QuickConnectPolicy.kt', policy)
+    shutil.copyfile(ROOT / 'overlay/PersonalSession.kt', session)
     testpath.mkdir(parents=True, exist_ok=True)
     androidtest.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / 'overlay/PolicyJUnitTest.kt', testpath / 'PolicyJUnitTest.kt')

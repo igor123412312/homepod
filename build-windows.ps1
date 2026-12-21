@@ -11,8 +11,8 @@ $studioJava = 'C:\Program Files\Android\Android Studio\jbr'
 if (-not $env:JAVA_HOME -and (Test-Path $studioJava)) { $env:JAVA_HOME = $studioJava }
 Push-Location .\_centuryplay
 try {
-    & .\gradlew.bat --no-daemon assembleDebug testDebugUnitTest assembleDebugAndroidTest
+    & .\gradlew.bat --no-daemon assemblePersonal testDebugUnitTest
     if ($LASTEXITCODE -ne 0) { throw 'Gradle build/test failed' }
-    Copy-Item '.\app\build\outputs\apk\debug\app-debug.apk' '..\HomePod-Music-v0.6-debug.apk' -Force
+    Copy-Item '.\app\build\outputs\apk\personal\app-personal.apk' '..\HomePod-Music-0.9.1.apk' -Force
 } finally { Pop-Location }
-Write-Host 'APK: HomePod-Music-v0.6-debug.apk'
+Write-Host 'APK: HomePod-Music-0.9.1.apk'

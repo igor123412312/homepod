@@ -1,6 +1,7 @@
 package com.airplay.streamer
 
 import com.airplay.streamer.QuickConnectPolicy.ConnectionAction
+import com.airplay.streamer.QuickConnectPolicy.Phase
 
 fun runPolicyChecks(): Int {
     var checks = 0
@@ -43,6 +44,26 @@ fun runPolicyChecks(): Int {
         val fraction = QuickConnectPolicy.volumeFraction(pct)
         verify(fraction in 0f..1f && kotlin.math.abs(fraction * 100 - pct.coerceIn(0, 100)) < .001f, "volume $pct")
     }
+    fun phase(
+        permissions: Boolean = true, pending: Boolean = false, streaming: Boolean = false, silence: Long = 0,
+        reconnecting: Boolean = false, needsAction: Boolean = false, failed: Boolean = false, online: Boolean = true
+    ) = QuickConnectPolicy.phase(permissions, pending, streaming, silence, reconnecting, needsAction, failed, online)
+    verify(phase() == Phase.READY, "ready")
+    verify(phase(online = false) == Phase.SEARCHING, "saved speaker offline is not ready")
+    verify(phase(permissions = false) == Phase.NEEDS_PERMISSIONS, "permissions")
+    verify(phase(pending = true) == Phase.CONNECTING, "connecting")
+    verify(phase(failed = true) == Phase.FAILED, "a failure is not shown as streaming or ready")
+    verify(phase(pending = true, failed = true) == Phase.CONNECTING, "retry hides the old failure")
+    verify(phase(reconnecting = true) == Phase.RECONNECTING, "reconnecting")
+    verify(phase(needsAction = true, pending = true) == Phase.NEEDS_ACTION, "pin or accept")
+    verify(phase(streaming = true) == Phase.STREAMING, "streaming")
+    verify(phase(streaming = true, silence = 7_999) == Phase.STREAMING, "short silence is normal")
+    verify(phase(streaming = true, silence = 8_000) == Phase.STREAMING_SILENT, "long silence is reported")
+    verify("«Дім»" in QuickConnectPolicy.explainFailure("SETUP rejected: 403"), "403 names the Home setting")
+    verify("«Дім»" in QuickConnectPolicy.explainFailure("failed with 470"), "470 names the Home setting")
+    verify("Wi-Fi" in QuickConnectPolicy.explainFailure("Can't reach HomePod"), "unreachable names the network")
+    verify("«Дім»" !in QuickConnectPolicy.explainFailure("port 54031"), "digits inside a number are not a code")
+    verify(QuickConnectPolicy.explainFailure(null).isNotBlank(), "unknown failure")
     return checks
 }
 
