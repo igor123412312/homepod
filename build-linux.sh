@@ -6,5 +6,5 @@ python3 prepare.py
 cd _centuryplay
 chmod +x ./gradlew
 ./gradlew --no-daemon assemblePersonal testDebugUnitTest
-cp app/build/outputs/apk/personal/app-personal.apk ../HomePod-Music-0.9.1.apk
-echo "APK: HomePod-Music-0.9.1.apk"
+cp app/build/outputs/apk/personal/app-personal.apk ../HomePod-Music-0.9.2.apk
+echo "APK: HomePod-Music-0.9.2.apk"

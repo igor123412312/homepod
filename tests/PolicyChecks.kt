@@ -64,6 +64,40 @@ fun runPolicyChecks(): Int {
     verify("Wi-Fi" in QuickConnectPolicy.explainFailure("Can't reach HomePod"), "unreachable names the network")
     verify("«Дім»" !in QuickConnectPolicy.explainFailure("port 54031"), "digits inside a number are not a code")
     verify(QuickConnectPolicy.explainFailure(null).isNotBlank(), "unknown failure")
+
+    // Groups of speakers.
+    fun near(a: Float?, b: Float) = a != null && kotlin.math.abs(a - b) < .001f
+    verify(SpeakerGroup.latencyMs(200, 1) == 200, "one speaker keeps the short buffer")
+    verify(SpeakerGroup.latencyMs(200, 2) == SpeakerGroup.GROUP_LATENCY_MS, "a group gets the long buffer")
+    verify(SpeakerGroup.latencyMs(3000, 2) == 3000, "a longer user setting wins")
+    val rooms = mapOf("a" to .8f, "b" to .4f)
+    val quieter = SpeakerGroup.scale(rooms, .4f)
+    verify(near(quieter["a"], .4f) && near(quieter["b"], .2f), "group volume keeps the balance")
+    val silent = SpeakerGroup.scale(rooms, 0f)
+    verify(silent.values.all { it == 0f }, "group volume reaches zero")
+    verify(SpeakerGroup.scale(silent, .5f).values.all { near(it, .5f) }, "group volume leaves zero")
+    verify(SpeakerGroup.scale(rooms, 3f).values.all { it in 0f..1f }, "group volume is limited")
+    verify(SpeakerGroup.scale(emptyMap(), .5f).isEmpty(), "no speakers")
+    verify(near(SpeakerGroup.step(.98f, true), 1f) && near(SpeakerGroup.step(.02f, false), 0f), "key steps are limited")
+    val saved = setOf("a", "b")
+    verify(SpeakerGroup.autoStart(saved, emptySet(), setOf("a", "x"), false).isEmpty(), "tile waits for the group")
+    verify(SpeakerGroup.autoStart(saved, emptySet(), setOf("a", "x"), true) == setOf("a"), "then starts what is there")
+    verify(SpeakerGroup.autoStart(saved, setOf("x"), saved + "x", false) == saved, "tile starts the saved group")
+    verify(SpeakerGroup.autoStart(emptySet(), emptySet(), saved, true).isEmpty(), "tile never picks a stranger")
+    verify(SpeakerGroup.offset(0, true) == 10 && SpeakerGroup.offset(-500, false) == -500, "offset steps")
+    val sentValues = mutableListOf<Float>()
+    var wanted = .1f
+    LatestOnly().run({ wanted }) { sentValues += it; if (wanted < .3f) wanted += .1f }
+    verify(near(sentValues.last(), wanted) && sentValues.size == 3, "the newest volume is always sent")
+    val many = LatestOnly()
+    val target = java.util.concurrent.atomic.AtomicInteger()
+    val delivered = java.util.concurrent.atomic.AtomicInteger(-1)
+    (1..8).map { n ->
+        kotlin.concurrent.thread {
+            repeat(500) { target.set(n * 1000 + it); many.run({ target.get().toFloat() }) { v -> delivered.set(v.toInt()) } }
+        }
+    }.forEach { it.join() }
+    verify(delivered.get() == target.get(), "parallel slider updates end on the last value")
     return checks
 }
 

@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
-      APP_VERSION: "0.9.1"
+      APP_VERSION: "0.9.2"
       APK: _centuryplay/app/build/outputs/apk/personal/app-personal.apk
     steps:
       - uses: actions/checkout@v4
@@ -131,6 +131,13 @@ jobs:
             sleep 8 && adb shell pidof ua.homepodmusic.personalcast
             adb uninstall ua.homepodmusic.personalcast
             cd _centuryplay && ./gradlew --no-daemon connectedDebugAndroidTest
+            mkdir -p screens && adb pull /sdcard/homepod-idle.png screens/ && adb pull /sdcard/homepod-playing.png screens/ && adb pull /sdcard/homepod-problem.png screens/ && adb pull /sdcard/homepod-settings.png screens/
+      - name: Upload screenshots of the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: HomePod-Music-${{ env.APP_VERSION }}-screens
+          path: screens/
+          if-no-files-found: error
       - name: Upload emulator test reports on failure
         if: failure()
         uses: actions/upload-artifact@v4

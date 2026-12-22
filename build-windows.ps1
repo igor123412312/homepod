@@ -13,6 +13,6 @@ Push-Location .\_centuryplay
 try {
     & .\gradlew.bat --no-daemon assemblePersonal testDebugUnitTest
     if ($LASTEXITCODE -ne 0) { throw 'Gradle build/test failed' }
-    Copy-Item '.\app\build\outputs\apk\personal\app-personal.apk' '..\HomePod-Music-0.9.1.apk' -Force
+    Copy-Item '.\app\build\outputs\apk\personal\app-personal.apk' '..\HomePod-Music-0.9.2.apk' -Force
 } finally { Pop-Location }
-Write-Host 'APK: HomePod-Music-0.9.1.apk'
+Write-Host 'APK: HomePod-Music-0.9.2.apk'

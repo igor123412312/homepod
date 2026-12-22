@@ -19,8 +19,8 @@ SOURCE_REF = 'v2.1.2'
 SOURCE_COMMIT = 'e241344a61008936186718ee0b2feec40ab81e79'  # GitHub-verified release tag
 SOURCE_DIR = ROOT / '_centuryplay'
 APP_ID = 'ua.homepodmusic.personalcast'
-VERSION_NAME = '0.9.1'
-VERSION_CODE = 12
+VERSION_NAME = '0.9.2'
+VERSION_CODE = 13
 YTM_PACKAGE = 'com.google.android.apps.youtube.music'
 
 
@@ -208,7 +208,8 @@ def patch_without_notification_access(source: str) -> str:
 
         /** Milliseconds of continuous digital silence, for the status and diagnostics. */
         val silenceMs: Long get() = instance?.session?.engine?.silenceMs ?: 0L
-        val packetsCaptured: Long get() = instance?.session?.engine?.packetsCaptured ?: 0L''',
+        val packetsCaptured: Long get() = instance?.session?.engine?.packetsCaptured ?: 0L
+        val latencyMs: Long get() = instance?.session?.engine?.context?.let { it.latencyFrames * 1000 / it.sampleRate } ?: 0L''',
         'expose capture health')
     # Stop must also stop the music, or it continues from the phone speaker.
     source = substitute_exactly_once(source,
@@ -291,6 +292,110 @@ def patch_consent(source: str) -> str:
 
 
 
+def patch_service_for_groups(source: str) -> str:
+    """Volume keys, buffer length and notification taps in the streaming service."""
+    # Volume-down cannot be noticed when the phone is already at 0 (see patch_volume_keys).
+    source = substitute_exactly_once(source,
+        r'VolumeKeyPolicy\.parkedIndex\(am\.getStreamMaxVolume\(AudioManager\.STREAM_MUSIC\)\), 0\)',
+        'if (prefs.volumeKeysControlSpeakers) VolumeKeyPolicy.parkedIndex(am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)) else 0, 0)',
+        'silent phone when volume keys are not used')
+    source = substitute_exactly_once(source,
+        r'latencyMs = prefs\.latencyMs\.coerceIn\(150, 4000\)',
+        'latencyMs = com.airplay.streamer.SpeakerGroup.latencyMs(prefs.latencyMs.coerceIn(150, 4000), '
+        'com.airplay.streamer.SpeakerGroup.expected)',
+        'group buffer from the first packet')
+    # Notification taps opened the upstream screen instead of the everyday one.
+    source = substitute_exactly_once(source,
+        r'Intent\(this, MainActivity::class\.java\)\.addFlags\(Intent\.FLAG_ACTIVITY_SINGLE_TOP\)',
+        'Intent(this, com.airplay.streamer.HomePodMusicLauncherActivity::class.java)'
+        '.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)',
+        'streaming notification target')
+    return substitute_exactly_once(source,
+        r'(val open = PendingIntent\.getActivity\(this, 5, Intent\(this, )MainActivity(::class\.java\))',
+        r'\g<1>com.airplay.streamer.HomePodMusicLauncherActivity\g<2>', 'alert target')
+
+
+def patch_volume_keys(source: str) -> str:
+    # Android 17 sends the volume keys to the phone's music stream while YouTube Music is in
+    # front. The service parks that stream and treats a change as a key press. Parked at 0,
+    # volume-down changes nothing, so it was never seen. Capture is taken before this volume.
+    return substitute_exactly_once(source,
+        r'fun parkedIndex\(maxIndex: Int\): Int = if \(maxIndex >= 50\) 1 else 0',
+        '@Suppress("UNUSED_PARAMETER")\n    fun parkedIndex(maxIndex: Int): Int = 1', 'volume keys work both ways')
+
+
+def patch_volume_keys_test(source: str) -> str:
+    return substitute_exactly_once(source,
+        r'assertEquals\(0, VolumeKeyPolicy\.parkedIndex\(15\)\)',
+        'assertEquals(1, VolumeKeyPolicy.parkedIndex(15))', 'parked index expectation')
+
+
+def patch_audio_sink(source: str) -> str:
+    # The buffer grows when a second speaker joins; every sync packet reads the current value.
+    return substitute_exactly_once(source,
+        r'val latencyFrames: Long,', '@Volatile var latencyFrames: Long,', 'adjustable buffer')
+
+
+def patch_stream_session(source: str) -> str:
+    source = substitute_exactly_once(source,
+        r'(        entry\.removed = false\n)(        entry\.job = scope\.launch \{ connectWithRetry\(entry, initial = true\) \})',
+        r'''\g<1>        val groupFrames = com.airplay.streamer.SpeakerGroup.latencyMs(settings.latencyMs, entries.size).toLong() *
+            engine.context.sampleRate / 1000
+        if (groupFrames > engine.context.latencyFrames) {
+            engine.context.latencyFrames = groupFrames
+            LogServer.log("Group of ${entries.size}: buffer raised to ${groupFrames * 1000 / engine.context.sampleRate} ms")
+        }
+\g<2>''', 'longer buffer for a group')
+    source = substitute_exactly_once(source,
+        r'(@Volatile var volume: Float = 0\.5f)',
+        r'\g<1>\n        val volumeSender = com.airplay.streamer.LatestOnly()', 'one volume request at a time')
+    return substitute_exactly_once(source,
+        r'scope\.launch \{ sink\.setVolume\(entry\.volume\) \}',
+        'scope.launch { entry.volumeSender.run({ entry.volume }) { sink.setVolume(it) } }', 'send only the newest volume')
+
+
+def patch_airplay2_sink(source: str) -> str:
+    """Numbers for the diagnostics: is the speaker synced, are packets on time, is volume accepted."""
+    source = substitute_exactly_once(source,
+        r'(    private val packetsResent = AtomicLong\(\)\n)',
+        r'''\g<1>    @Volatile private var sendLagMs = 0L
+    @Volatile private var maxSendLagMs = 0L
+    @Volatile private var volumeReply = "not sent"
+''', 'diagnostic counters')
+    source = substitute_exactly_once(source,
+        r'(        firstPacket = false\n)',
+        r'''\g<1>        if (context.timeline.isStarted) {
+            sendLagMs = (context.timeline.frameAt(NtpClock.nowNanos()) - packet.frameIndex) * 1000 / context.sampleRate
+            if (sendLagMs > maxSendLagMs) maxSendLagMs = sendLagMs
+        }
+''', 'measure send delay')
+    source = substitute_exactly_once(source,
+        r'\}\.onFailure \{ LogServer\.d\(TAG, "setVolume failed: \$\{it\.message\}"\) \}',
+        '''}.onSuccess {
+            volumeReply = it.statusCode.toString()
+            if (it.statusCode != 200) LogServer.d(TAG, "$displayName: volume refused with ${it.statusCode}")
+        }.onFailure {
+            volumeReply = "failed"
+            LogServer.d(TAG, "setVolume failed: ${it.message}")
+        }''', 'record the reply to a volume request')
+    return substitute_exactly_once(source,
+        r'(\$\{packetsResent\.get\(\)\} resent)"',
+        r'\g<1> · send delay $sendLagMs ms (max $maxSendLagMs) · clock requests ${timingServer.requests.get()} · volume reply $volumeReply"',
+        'diagnostics in stats')
+
+
+def patch_timing_server(source: str) -> str:
+    source = substitute_exactly_once(source,
+        r'(    private var socket: DatagramSocket\? = null\n)',
+        r'''\g<1>
+    /** 0 while streaming means that the speaker does not use our clock. */
+    val requests = java.util.concurrent.atomic.AtomicLong()
+''', 'timing request counter')
+    return substitute_exactly_once(source,
+        r'(if \(packet\.length < 32\) continue\n)',
+        r'\g<1>                    requests.incrementAndGet()\n', 'count timing requests')
+
+
 def patch_app_and_tile_strings(source: str) -> str:
     source = patch_strings(source)
     return substitute_exactly_once(source,
@@ -334,7 +439,7 @@ def prepare(src: Path = SOURCE_DIR, download: bool = True) -> Path:
     targets = {
         'app/build.gradle.kts': lambda text: patch_personal_build_type(patch_instrumentation_gradle(patch_gradle(text))),
         'app/src/main/AndroidManifest.xml': patch_manifest,
-        'app/src/main/java/com/airplay/streamer/service/AudioCaptureService.kt': lambda text: patch_without_notification_access(patch_capture(text)),
+        'app/src/main/java/com/airplay/streamer/service/AudioCaptureService.kt': lambda text: patch_service_for_groups(patch_without_notification_access(patch_capture(text))),
         'app/src/main/java/com/airplay/streamer/service/AirPlayTileService.kt': patch_tile,
         'app/src/main/res/values/strings.xml': patch_app_and_tile_strings,
         'app/src/main/java/com/airplay/streamer/service/StreamController.kt': patch_permissions,
@@ -342,6 +447,12 @@ def prepare(src: Path = SOURCE_DIR, download: bool = True) -> Path:
         'app/src/main/java/com/airplay/streamer/util/LogServer.kt': patch_log_server,
         'app/src/main/java/com/airplay/streamer/router/MediaProjectionConsentActivity.kt': patch_consent,
         'app/src/main/java/com/airplay/streamer/MainActivity.kt': patch_main_activity,
+        'app/src/main/java/com/airplay/streamer/service/VolumeKeyPolicy.kt': patch_volume_keys,
+        'app/src/test/java/com/airplay/streamer/service/VolumeKeyPolicyTest.kt': patch_volume_keys_test,
+        'app/src/main/java/com/airplay/streamer/engine/AudioSink.kt': patch_audio_sink,
+        'app/src/main/java/com/airplay/streamer/engine/StreamSession.kt': patch_stream_session,
+        'app/src/main/java/com/airplay/streamer/airplay2/AirPlay2Sink.kt': patch_airplay2_sink,
+        'app/src/main/java/com/airplay/streamer/airplay2/NtpTimingServer.kt': patch_timing_server,
     }
     output_files = {}
     for relative_path, patch in targets.items():
@@ -368,6 +479,9 @@ def prepare(src: Path = SOURCE_DIR, download: bool = True) -> Path:
     shutil.copyfile(ROOT / 'overlay/ic_homepod_music.xml', icon)
     shutil.copyfile(ROOT / 'overlay/QuickConnectPolicy.kt', policy)
     shutil.copyfile(ROOT / 'overlay/PersonalSession.kt', session)
+    shutil.copyfile(ROOT / 'overlay/SpeakerGroup.kt', session.with_name('SpeakerGroup.kt'))
+    for name in ('ic_homepod_settings.xml', 'ic_homepod_back.xml'):
+        shutil.copyfile(ROOT / 'overlay' / name, icon.with_name(name))
     testpath.mkdir(parents=True, exist_ok=True)
     androidtest.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / 'overlay/PolicyJUnitTest.kt', testpath / 'PolicyJUnitTest.kt')
