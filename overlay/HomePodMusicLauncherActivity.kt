@@ -26,6 +26,7 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
@@ -150,6 +151,7 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
             ?: intent.getBooleanExtra(EXTRA_QUICK_CONNECT, false)
         quickStartAt = SystemClock.elapsedRealtime()
         buildUi()
+        onBackPressedDispatcher.addCallback(this, closeSettings)
         render()
         if (pending.isNotEmpty()) scheduleTimeout(connectStarted)
         lifecycleScope.launch {
@@ -211,10 +213,9 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
     }
 
-    @Deprecated("The settings page is a view, so Back must close it first")
-    override fun onBackPressed() {
-        if (settingsPage.visibility == View.VISIBLE) showSettings(false)
-        else @Suppress("DEPRECATION") super.onBackPressed()
+    /** Closes the settings page. The manifest enables predictive Back, which skips onBackPressed(). */
+    private val closeSettings = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = showSettings(false)
     }
 
     /** With this screen open the volume keys always reach the speakers, in both directions. */
@@ -784,6 +785,7 @@ class HomePodMusicLauncherActivity : AppCompatActivity() {
 
     private fun showSettings(show: Boolean) {
         if (show) renderOffsets()
+        closeSettings.isEnabled = show
         settingsPage.visibility = if (show) View.VISIBLE else View.GONE
         mainPage.visibility = if (show) View.GONE else View.VISIBLE
         render()

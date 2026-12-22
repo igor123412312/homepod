@@ -36,9 +36,10 @@ class LauncherSmokeTest {
     private val activity = ActivityScenarioRule(HomePodMusicLauncherActivity::class.java)
     @get:Rule val chain: TestRule = RuleChain.outerRule(grant).around(activity)
 
-    @Test fun searchIsShownWhenNoSpeakerIsFound() {
+    // On an emulator the debug build always lists one made-up speaker, "Emulator Test".
+    @Test fun foundSpeakerIsOffered() {
         onView(withText("HomePod Music")).check(matches(isDisplayed()))
-        onView(withText("Шукаємо колонки")).check(matches(isDisplayed()))
+        onView(withText("Де грати?")).check(matches(isDisplayed()))
     }
 
     @Test fun nothingToPlayOrStopWithoutSpeaker() {
@@ -52,7 +53,7 @@ class LauncherSmokeTest {
         onView(withText("Кнопки гучності керують колонками")).check(matches(isDisplayed()))
         onView(withText("Код або пароль колонки")).perform(scrollTo()).check(matches(isDisplayed()))
         pressBack()
-        onView(withText("Шукаємо колонки")).check(matches(isDisplayed()))
+        onView(withText("Де грати?")).check(matches(isDisplayed()))
     }
 
     @Test fun diagnosticCopyDoesNotCrash() {
@@ -64,7 +65,7 @@ class LauncherSmokeTest {
     @Test fun searchAgainReturnsToTheMainPage() {
         onView(withContentDescription("Налаштування")).perform(click())
         onView(withText("Знайти колонки знову")).perform(scrollTo(), click())
-        onView(withText("Шукаємо колонки")).check(matches(isDisplayed()))
+        onView(withText("Де грати?")).check(matches(isDisplayed()))
     }
 
     // ------------------------------------------------------------------ screens with speakers
@@ -120,7 +121,7 @@ class LauncherSmokeTest {
             mapOf("id0" to QuickConnectPolicy.explainFailure("HTTP 403"))
         )
         onView(withText("Грає: Bedroom")).check(matches(isDisplayed()))
-        onView(withText("Ще раз")).check(matches(isDisplayed()))
+        onView(withContentDescription("Підключити Kitchen ще раз")).check(matches(isDisplayed()))
         screenshot("problem")
     }
 
